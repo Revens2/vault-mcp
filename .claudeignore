@@ -1,0 +1,11 @@
+*.log
+dist/
+coverage/
+tmp/
+node_modules/
+.git/
+.codegraph/
+graphify-out/
+.fastembed_cache/
+.pytest_cache/
+__pycache__/
