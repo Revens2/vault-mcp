@@ -392,7 +392,9 @@ def test_ingest_status_deprecie_sans_quota(mcp):
 
 # ------------------------------------------------------------------ garde no-LLM
 FORBIDDEN = ["generateContent", "countTokens", "GEMINI_API_KEY", "AGY_BIN",
-             "SUBMIT_MODE", "RESOURCE_EXHAUSTED"]
+             "SUBMIT_MODE", "RESOURCE_EXHAUSTED", "EXTRACT_MODEL_CASCADE",
+             "SAFETY_BLOCK_NONE", "thinking_config", "ModelCascade",
+             "generativelanguage"]
 
 
 def test_aucun_appel_llm_dans_le_chemin_production():
@@ -435,3 +437,73 @@ def test_e2e_via_wrappers_mcp(mcp):
     assert res["merged"] == 1
     st = convia_mcp.ingest_status()
     assert st["merged"] >= 1
+
+
+# ------------------------------------------------------- correctifs revue
+def test_claim_recupere_bail_expire_sans_reaper(wj):
+    # Pas de tache de fond : un lease mort doit etre reattribuable par claim.
+    wj.sync_source("raw/a.md", "a" * 64, DOC)
+    job = wj.claim(limit=1)["jobs"][0]
+    conn = wj.connect()
+    conn.execute("UPDATE wiki_jobs SET expires_at=1 WHERE job_id=?",
+                 (job["job_id"],))
+    conn.commit()
+    conn.close()
+    repris = wj.claim(limit=10)["jobs"]
+    rejoues = [j for j in repris if j["job_id"] == job["job_id"]]
+    assert len(rejoues) == 1  # le bail mort est reattribue, pas perdu
+    assert rejoues[0]["lease_id"] != job["lease_id"]
+    assert rejoues[0]["fencing_token"] == job["fencing_token"] + 1
+
+
+def test_renew_bail_expire_refuse(wj):
+    wj.sync_source("raw/a.md", "a" * 64, DOC)
+    job = wj.claim(limit=1)["jobs"][0]
+    conn = wj.connect()
+    conn.execute("UPDATE wiki_jobs SET expires_at=1 WHERE job_id=?",
+                 (job["job_id"],))
+    conn.commit()
+    conn.close()
+    with pytest.raises(wj.WikiJobsError, match="lease-expired"):
+        wj.release(job["job_id"], job["lease_id"], "renew")
+    # Le job est rendu a la file, pas resuscite.
+    assert wj.claim(limit=10)["leased"] >= 1
+
+
+def test_validation_plafonds(wj):
+    ok, errs, _, _ = wj.validate_extraction(_valid_extraction())
+    assert ok, errs
+    doc = _valid_extraction()
+    doc["note"]["sections"] = [
+        {"heading": f"S{i}", "markdown": "x" * 300} for i in range(101)]
+    ok, errs, _, _ = wj.validate_extraction(doc)
+    assert not ok and any("sections" in e for e in errs)
+    doc = _valid_extraction()
+    doc["entities"] = [dict(doc["entities"][0], slug=f"e-{i}")
+                       for i in range(501)]
+    ok, errs, _, _ = wj.validate_extraction(doc)
+    assert not ok and any("entites" in e for e in errs)
+    doc = _valid_extraction()
+    doc["issues"] = [{"code": "c", "detail": "d" * 5000}]
+    ok, _, _, norm = wj.validate_extraction(doc)
+    assert ok and len(norm["issues"][0]["detail"]) == wj.MAX_ISSUE_DETAIL
+    doc = _valid_extraction()
+    doc["issues"] = [{"node": "pas-un-dict-valide"}]
+    ok, _, _, norm = wj.validate_extraction(doc)
+    assert ok and norm["issues"] == []
+
+
+def test_wrapper_rejette_entiers_non_numeriques(mcp):
+    convia_mcp, _ = mcp
+    with pytest.raises(convia_mcp.ConviaError, match="non numerique"):
+        convia_mcp.wiki_claim(limit="beaucoup")
+    with pytest.raises(convia_mcp.ConviaError, match="non numerique"):
+        convia_mcp.wiki_submit("j", "l", "pas-un-entier", "v", {})
+
+
+def test_tokenizer_repli_unifie():
+    import vault_mcp
+    root = Path(vault_mcp.__file__).parent
+    text = (root / "wiki_jobs.py").read_text(encoding="utf-8")
+    assert "BYTES_PER_TOKEN_FALLBACK = 2.44" in text
+    assert '"bytes-fallback"' in text

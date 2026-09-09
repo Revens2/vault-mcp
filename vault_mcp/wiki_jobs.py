@@ -62,7 +62,10 @@ CHUNK_MIN_TOKENS = int(os.environ.get("WIKI_CHUNK_MIN_TOKENS", "50000"))
 CHUNK_MIN_FLOOR = int(os.environ.get("WIKI_CHUNK_MIN_FLOOR", "8000"))
 CHUNK_TARGET_RATIO = 0.9
 CHUNK_OVERLAP_RATIO = 0.08
-BYTES_PER_TOKEN_FALLBACK = 4.0
+# Repli partage avec llm_wiki_extract (ratio mesure sur le corpus) : en
+# l'absence de tiktoken, `octets / 2.44` SURESTIME les tokens, donc decoupe
+# plus petit — jamais l'inverse. Meme valeur, meme methode des deux cotes.
+BYTES_PER_TOKEN_FALLBACK = 2.44
 
 _HEADING_RE = re.compile(r"^#{1,6} ", re.M)
 
@@ -134,8 +137,7 @@ def estimate_tokens_local(text: str) -> tuple[int, str]:
         enc = tiktoken.get_encoding("cl100k_base")
         return len(enc.encode(text)), "tiktoken-cl100k"
     except Exception:
-        n = int(len(text.encode("utf-8")) / BYTES_PER_TOKEN_FALLBACK) + 1
-        return n, "bytes4-fallback"
+        return int(len(text.encode("utf-8")) / BYTES_PER_TOKEN_FALLBACK) + 1, "bytes-fallback"
 
 
 def _boundary(text: str, lo: int, hi: int) -> int:
@@ -238,10 +240,6 @@ def sync_source(source: str, source_hash: str, content: str,
     now = _now_iso()
     conn = connect()
     try:
-        stale = 0
-        for c in chunks:
-            # Un autre hash pour la meme source avec des jobs non termines ?
-            pass
         conn.execute("BEGIN IMMEDIATE")
         # Marquer stale les anciens hash non termines de cette source.
         cur = conn.execute(
@@ -325,14 +323,18 @@ def claim(limit: int = 10, max_bytes: int = 0,
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        # Les baux expires sont reattribuables, quel que soit leur statut :
+        # sans ca, un job `leased` dont le detenteur est mort resterait coince
+        # (starvation, aucun reaper en tache de fond par conception).
         rows = conn.execute(
             "SELECT * FROM wiki_jobs WHERE contract_version=?"
-            " AND status IN ('pending','deferred')"
             " AND attempts < ?"
-            " AND (expires_at IS NULL OR expires_at < ?)"
-            " AND NOT (status='deferred' AND lease_id IS NOT NULL)"
+            " AND ((status IN ('pending','deferred')"
+            "       AND (expires_at IS NULL OR expires_at < ?))"
+            "      OR (status = 'leased' AND expires_at IS NOT NULL"
+            "          AND expires_at < ?))"
             " ORDER BY created_at ASC LIMIT ?",
-            (CONTRACT_VERSION, MAX_ATTEMPTS, now, limit * 4),
+            (CONTRACT_VERSION, MAX_ATTEMPTS, now, now, limit * 4),
         ).fetchall()
         picked = []
         total_bytes = 0
@@ -346,11 +348,13 @@ def claim(limit: int = 10, max_bytes: int = 0,
             new_fencing = int(row["fencing_token"] or 0) + 1
             cur = conn.execute(
                 "UPDATE wiki_jobs SET status='leased', lease_id=?,"
-                " fencing_token=?, expires_at=?, updated_at=?"
-                " WHERE job_id=? AND status IN ('pending','deferred')"
-                    " AND (expires_at IS NULL OR expires_at < ?)",
-                    (lease_id, new_fencing, expires,
-                     _now_iso(), row["job_id"], now),
+                " fencing_token=?, expires_at=?, renews=0, updated_at=?,"
+                " last_error=CASE WHEN status='leased'"
+                " THEN 'reattribue apres expiration' ELSE last_error END"
+                " WHERE job_id=? AND status IN ('pending','deferred','leased')"
+                " AND (expires_at IS NULL OR expires_at < ?)",
+                (lease_id, new_fencing, expires,
+                 _now_iso(), row["job_id"], now),
             )
             if cur.rowcount == 1:
                 total_bytes += cb
@@ -423,6 +427,19 @@ _NAME_FORBIDDEN = re.compile(r'[/\\:*?"<>|]')
 _TOKEN_RE = re.compile(r"\{\{E:([^}]{1,120})\}\}")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+# Plafonds anti-remplissage (spool borne, disque protege). Genereux : un
+# document legitime ne les touche jamais ; un modele divergent est refuse au
+# lieu d'etre spoolise sans limite.
+MAX_SECTIONS = 100
+MAX_SECTION_CHARS = 50_000
+MAX_ENTITIES = 500
+MAX_RELATIONS = 500
+MAX_ISSUES = 100
+MAX_ISSUE_DETAIL = 2_000
+MAX_ALIASES = 20
+MAX_ENTITY_TAGS = 20
+MAX_WARNINGS = 100
+
 
 def _slugify(text: object, maxlen: int = 80) -> str:
     t = unicodedata.normalize("NFKD", str(text or ""))
@@ -462,6 +479,9 @@ def validate_extraction(doc: object, source_path: str = "") -> tuple[bool, list[
     if not isinstance(secs, list) or not secs:
         errs.append("note.sections vide")
         secs = []
+    if len(secs) > MAX_SECTIONS:
+        errs.append(f"trop de sections ({len(secs)} > {MAX_SECTIONS})")
+        secs = secs[:MAX_SECTIONS]
     body = 0
     kept = []
     for s in secs:
@@ -474,6 +494,9 @@ def validate_extraction(doc: object, source_path: str = "") -> tuple[bool, list[
             continue
         if not hd:
             s["heading"] = "Resume"
+        if len(md) > MAX_SECTION_CHARS:
+            errs.append(f"section trop longue ({len(md)} > {MAX_SECTION_CHARS})")
+            continue
         body += len(md)
         kept.append(s)
     note["sections"] = kept
@@ -510,6 +533,9 @@ def validate_extraction(doc: object, source_path: str = "") -> tuple[bool, list[
     ents = doc.get("entities")
     if not isinstance(ents, list):
         ents = []
+    if len(ents) > MAX_ENTITIES:
+        errs.append(f"trop d'entites ({len(ents)} > {MAX_ENTITIES})")
+        ents = ents[:MAX_ENTITIES]
     good, byslug = [], {}
     for e in ents:
         if not isinstance(e, dict):
@@ -537,12 +563,12 @@ def validate_extraction(doc: object, source_path: str = "") -> tuple[bool, list[
         if len(ev) > 200:
             e["evidence"] = ev[:200]
         et: list[str] = []
-        for t in (e.get("tags") or []):
+        for t in (e.get("tags") or [])[:MAX_ENTITY_TAGS]:
             v = _slugify(t, 40) if isinstance(t, str) else ""
             if v and v not in et:
                 et.append(v)
         e["tags"] = et
-        e["aliases"] = [a.strip() for a in (e.get("aliases") or [])
+        e["aliases"] = [a.strip() for a in (e.get("aliases") or [])[:MAX_ALIASES]
                         if isinstance(a, str) and a.strip()]
         if es in byslug:
             warns.append(f"entite dupliquee : {es}")
@@ -568,7 +594,13 @@ def validate_extraction(doc: object, source_path: str = "") -> tuple[bool, list[
         warns.append("wikilink [[...]] present")
 
     rels, dropped = [], 0
-    for r in (doc.get("relations") or []):
+    rel_in = doc.get("relations") or []
+    if not isinstance(rel_in, list):
+        rel_in = []
+    if len(rel_in) > MAX_RELATIONS:
+        errs.append(f"trop de relations ({len(rel_in)} > {MAX_RELATIONS})")
+        rel_in = rel_in[:MAX_RELATIONS]
+    for r in rel_in:
         if not isinstance(r, dict):
             continue
         f, t = (r.get("from") or "").strip(), (r.get("to") or "").strip()
@@ -585,6 +617,32 @@ def validate_extraction(doc: object, source_path: str = "") -> tuple[bool, list[
     if dropped:
         warns.append(f"{dropped} relation(s) pendante(s) ecartee(s)")
     doc["relations"] = rels
+
+    issues = doc.get("issues")
+    if issues is None:
+        issues = []
+    if not isinstance(issues, list):
+        errs.append("issues non-liste")
+        issues = []
+    if len(issues) > MAX_ISSUES:
+        errs.append(f"trop d'issues ({len(issues)} > {MAX_ISSUES})")
+        issues = issues[:MAX_ISSUES]
+    kept_issues = []
+    for iss in issues:
+        if not isinstance(iss, dict):
+            continue
+        code = iss.get("code")
+        detail = iss.get("detail")
+        code = str(code).strip()[:80] if code is not None else ""
+        detail = str(detail) if detail is not None else ""
+        if not code:
+            warns.append("issue sans code ignoree")
+            continue
+        if len(detail) > MAX_ISSUE_DETAIL:
+            detail = detail[:MAX_ISSUE_DETAIL]
+            warns.append("issue.detail tronque")
+        kept_issues.append({"code": code, "detail": detail})
+    doc["issues"] = kept_issues
 
     try:
         conf = float(doc.get("confidence"))
@@ -604,7 +662,7 @@ def _spool_path(source_hash: str, idx: int) -> Path:
 
 def _write_atomic_json(path: Path, obj: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     with tmp.open("w", encoding="utf-8") as fh:
         json.dump(obj, fh, ensure_ascii=False, indent=1)
         fh.write("\n")
@@ -656,6 +714,9 @@ def submit(job_id: str, lease_id: str, fencing_token: int,
                 (_now_iso(), job_id))
             conn.commit()
             raise WikiJobsError("stale : la source a change, relire le nouveau job")
+        # Idempotence AVANT controle du bail, a dessein : le retry d'un appel
+        # MCP dont la reponse s'est perdue (bail eventuellement expire
+        # entre-temps) doit rendre le meme recu, pas une erreur de bail.
         if row["status"] in ("submitted", "merged") and row["payload_hash"]:
             # Idempotence : meme payload -> meme recu ; payload != -> conflit.
             canon = _canonical(extraction)
@@ -768,7 +829,16 @@ def release(job_id: str, lease_id: str, action: str = "release",
                 (att, (reason or "defer")[:300], now, job_id))
             conn.commit()
             return {"status": "pending", "job_id": job_id, "attempts": att}
-        # renew, borne.
+        # renew, borne. Politique : un renew accorde un bail standard FRAIS
+        # (DEFAULT_LEASE_S depuis maintenant), jamais une resurrection : un
+        # bail expire est rendu a la file et le renew est refuse.
+        if int(row["expires_at"] or 0) < _now_ts():
+            conn.execute(
+                "UPDATE wiki_jobs SET status='pending', lease_id=NULL,"
+                " expires_at=NULL, updated_at=? WHERE job_id=?",
+                (_now_iso(), job_id))
+            conn.commit()
+            raise WikiJobsError("lease-expired : bail expire, job remis en file")
         if int(row["renews"] or 0) >= MAX_RENEWS:
             raise WikiJobsError("renew borne atteinte, release puis re-claim")
         conn.execute(
@@ -913,16 +983,11 @@ def merge_pending(limit: int = 0, max_ms: int = 0) -> dict[str, object]:
                     ok, errs_v, _, _ = validate_extraction(doc, j["source"])
                     if not ok:
                         raise WikiJobsError(f"re-validation : {'; '.join(errs_v)[:200]}")
+                # Manifeste AVANT le basculeur d'etat : en cas de crash entre
+                # les deux, la ligne existe deja et le prochain merge la
+                # re-ecrit (doublon benin, lecture last-wins) au lieu de
+                # perdre la trace d'un groupe marque merge.
                 now = _now_iso()
-                cur = conn.execute(
-                    "UPDATE wiki_jobs SET status='merged', merged_at=?,"
-                    " lease_id=NULL, expires_at=NULL, updated_at=?"
-                    " WHERE source=? AND source_hash=?"
-                    " AND contract_version=? AND status='submitted'",
-                    (now, now, g["source"], g["source_hash"], CONTRACT_VERSION))
-                if (cur.rowcount or 0) <= 0:
-                    conn.execute("COMMIT")  # concurrent gagnant : rien a publier
-                    continue
                 _manifest_append({
                     "schema": 4, "contract_version": CONTRACT_VERSION,
                     "tokenizer": TOKENIZER, "path": g["source"],
@@ -930,6 +995,15 @@ def merge_pending(limit: int = 0, max_ms: int = 0) -> dict[str, object]:
                     "phase": "merge", "status": "merged",
                     "chunks": {"total": total, "done": total}, "produced": [],
                 })
+                cur = conn.execute(
+                    "UPDATE wiki_jobs SET status='merged', merged_at=?,"
+                    " lease_id=NULL, expires_at=NULL, updated_at=?"
+                    " WHERE source=? AND source_hash=?"
+                    " AND contract_version=? AND status='submitted'",
+                    (now, now, g["source"], g["source_hash"], CONTRACT_VERSION))
+                if (cur.rowcount or 0) <= 0:
+                    conn.execute("COMMIT")  # concurrent gagnant : rien a compter
+                    continue
                 conn.execute("COMMIT")
                 merged += 1
                 done_groups += 1

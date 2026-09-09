@@ -375,12 +375,25 @@ def ingest_start() -> dict[str, object]:
 
 
 # ------------------------------------------------- file Wiki ChatGPT-seul
+def _entier(valeur: object, defaut: int, nom: str) -> int:
+    """Entier MCP tolerant : une valeur non numerique est un refus explicite,
+    jamais une ValueError brute qui remonterait en erreur 500."""
+    if valeur is None or valeur == "":
+        return defaut
+    try:
+        return int(valeur)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise ConviaError(f"parametre {nom} non numerique : {valeur!r}")
+
+
 def wiki_claim(limit: int = 10, max_bytes: int = 0,
                lease_seconds: int = 3600) -> dict[str, object]:
     """Reservation atomique de jobs Wiki. Delegue a `wiki_jobs.claim`."""
     try:
-        return _wiki_jobs.claim(limit=limit, max_bytes=max_bytes,
-                                lease_seconds=lease_seconds)
+        return _wiki_jobs.claim(limit=_entier(limit, 10, "limit"),
+                                max_bytes=_entier(max_bytes, 0, "max_bytes"),
+                                lease_seconds=_entier(lease_seconds, 3600,
+                                                     "lease_seconds"))
     except (OSError, _wiki_jobs.WikiJobsError) as exc:
         raise ConviaError(str(exc))
 
@@ -397,7 +410,8 @@ def wiki_submit(job_id: str, lease_id: str, fencing_token: int,
                 contract_version: str, extraction: dict) -> dict[str, object]:
     """Soumission validee serveur + spool immediat. Idempotente."""
     try:
-        return _wiki_jobs.submit(job_id, lease_id, int(fencing_token),
+        return _wiki_jobs.submit(job_id, lease_id,
+                                 _entier(fencing_token, -1, "fencing_token"),
                                  contract_version, extraction)
     except (OSError, _wiki_jobs.WikiJobsError) as exc:
         raise ConviaError(str(exc))
@@ -415,7 +429,7 @@ def wiki_release(job_id: str, lease_id: str, action: str = "release",
 def wiki_merge_pending(limit: int = 0, max_ms: int = 0) -> dict[str, object]:
     """Drain deterministe du spool valide. Zero LLM."""
     try:
-        return _wiki_jobs.merge_pending(limit=int(limit or 0),
-                                        max_ms=int(max_ms or 0))
+        return _wiki_jobs.merge_pending(limit=_entier(limit, 0, "limit"),
+                                        max_ms=_entier(max_ms, 0, "max_ms"))
     except (OSError, _wiki_jobs.WikiJobsError) as exc:
         raise ConviaError(str(exc))
