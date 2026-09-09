@@ -433,3 +433,18 @@ def wiki_merge_pending(limit: int = 0, max_ms: int = 0) -> dict[str, object]:
                                         max_ms=_entier(max_ms, 0, "max_ms"))
     except (OSError, _wiki_jobs.WikiJobsError) as exc:
         raise ConviaError(str(exc))
+
+
+def wiki_sync(limit_files: int = 200) -> dict[str, object]:
+    """Decouverte + snapshot bornes des sources eligibles. Deterministe, sans LLM.
+
+    C'est ce qui remplit la file : sans sync, `claim` rend `jobs: []`. La
+    tache horaire l'appelle en tete de phase Wiki (borne : quelques centaines
+    de fichiers par run, quelques secondes). Idempotent et additif.
+    """
+    try:
+        n = _entier(limit_files, 200, "limit_files")
+        n = max(0, min(n, 2000))
+        return _wiki_jobs.sync_directory(limit_files=n)
+    except OSError as exc:
+        raise ConviaError(str(exc))

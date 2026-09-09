@@ -1303,6 +1303,25 @@ def wiki_ingest_merge_pending(limit: int = 0, max_ms: int = 0) -> dict[str, obje
         return _erreur(f"ERREUR: {exc}")
 
 
+@mcp.tool()
+def wiki_ingest_sync(limit_files: int = 200) -> dict[str, object]:
+    """Discover and snapshot a bounded set of eligible sources. No LLM.
+
+    This fills the queue: without a sync, `wiki_ingest_claim` returns
+    `jobs: []`. The hourly task calls this first in its Wiki phase (bounded:
+    up to 2000 files per call, a few seconds). Idempotent and additive:
+    already-queued sources are skipped, modified sources re-enter the queue.
+    Requires `mcp:ecriture`.
+    """
+    refus = _exiger_ecriture()
+    if refus:
+        return _erreur(refus)
+    try:
+        return convia_mcp.wiki_sync(limit_files=limit_files)
+    except (convia_mcp.ConviaError, OSError) as exc:
+        return _erreur(f"ERREUR: {exc}")
+
+
 
 def construire_application() -> Application:
     """Application ASGI complete : transport MCP derriere le middleware d'auth."""

@@ -416,7 +416,7 @@ def test_outils_mcp_exposes():
                  "convia_read_for_analysis", "convia_write_analysis",
                  "wiki_ingest_status", "wiki_ingest_start", "wiki_ingest_claim",
                  "wiki_ingest_read", "wiki_ingest_submit", "wiki_ingest_release",
-                 "wiki_ingest_merge_pending"):
+                 "wiki_ingest_merge_pending", "wiki_ingest_sync"):
         assert callable(getattr(server, tool)), tool
 
 
@@ -507,3 +507,31 @@ def test_tokenizer_repli_unifie():
     text = (root / "wiki_jobs.py").read_text(encoding="utf-8")
     assert "BYTES_PER_TOKEN_FALLBACK = 2.44" in text
     assert '"bytes-fallback"' in text
+
+
+def test_wiki_sync_remplit_la_file(tmp_path, wj):
+    raw = tmp_path / "raw"
+    (raw / "notes").mkdir(parents=True)
+    (raw / "notes" / "a.md").write_text("# A\n\nContenu. " * 20, encoding="utf-8")
+    (raw / "notes" / "b.md").write_text("# B\n\nContenu. " * 20, encoding="utf-8")
+    import os
+
+    os.environ["WIKI_RAW_DIR"] = str(raw)
+    import importlib
+
+    importlib.reload(wj)
+    try:
+        stats = wj.sync_directory(limit_files=10)
+        assert stats["eligibles"] == 2 and stats["jobs_crees"] == 2
+        again = wj.sync_directory(limit_files=10)
+        assert again["jobs_crees"] == 0  # idempotent
+        assert wj.claim(limit=10)["leased"] == 2
+    finally:
+        del os.environ["WIKI_RAW_DIR"]
+        importlib.reload(wj)
+
+
+def test_wiki_sync_wrapper_mcp(mcp):
+    convia_mcp, wj = mcp
+    with pytest.raises(convia_mcp.ConviaError, match="non numerique"):
+        convia_mcp.wiki_sync(limit_files="beaucoup")
