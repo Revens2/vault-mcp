@@ -20,6 +20,7 @@ from vault_mcp import dirty
 from vault_mcp.embed import DIMENSIONS
 from vault_mcp.index import (
     FICHIER_BACKLINKS,
+    FICHIER_MANIFESTE,
     FICHIER_META,
     FICHIER_VECTEURS,
     IGNORER,
@@ -60,7 +61,10 @@ def test_meta_json_est_le_seul_point_de_commit(
     monkeypatch.setattr(Path, "replace", espion)
     _index_initial(tmp_path, {"a.md": "alpha"})
 
-    assert bascules == [FICHIER_META]
+    # Le manifeste (2026-10-30) n'est qu'un pointeur ecrit APRES le commit : un
+    # crash entre les deux laisse un manifeste perime, ignore par les lecteurs
+    # (cf. test_manifeste_perime_ignore dans test_index_compact.py).
+    assert bascules == [FICHIER_META, FICHIER_MANIFESTE]
 
 
 def test_un_crash_avant_le_commit_laisse_la_generation_precedente_intacte(

@@ -550,10 +550,12 @@ def read_job(job_id: str, lease_id: str) -> dict[str, object]:
         if row["status"] not in ("leased", ALT_LEASED):
             raise WikiJobsError(f"job non loue (status={row['status']})")
         if int(row["expires_at"] or 0) < _now_ts():
+            # Conditionne au bail LU : si un claim l'a reattribue entre le SELECT et
+            # cet UPDATE, le nouveau bail n'est jamais ecrase (2 detenteurs du meme chunk).
             conn.execute(
                 "UPDATE wiki_jobs SET status=?, lease_id=NULL,"
-                " expires_at=NULL, updated_at=? WHERE job_id=?",
-                (_requeue_status(row), _now_iso(), job_id))
+                " expires_at=NULL, updated_at=? WHERE job_id=? AND lease_id=? AND status=?",
+                (_requeue_status(row), _now_iso(), job_id, lease_id, row["status"]))
             conn.commit()
             raise WikiJobsError("lease-expired : bail expire, job remis en file")
         return {
@@ -1097,10 +1099,12 @@ def submit(job_id: str, lease_id: str, fencing_token: int,
         if not lease_id or row["lease_id"] != lease_id:
             raise WikiJobsError("lease-invalid : bail inconnu ou reattribue")
         if int(row["expires_at"] or 0) < _now_ts():
+            # Conditionne au bail LU : si un claim l'a reattribue entre le SELECT et
+            # cet UPDATE, le nouveau bail n'est jamais ecrase (2 detenteurs du meme chunk).
             conn.execute(
                 "UPDATE wiki_jobs SET status=?, lease_id=NULL,"
-                " expires_at=NULL, updated_at=? WHERE job_id=?",
-                (_requeue_status(row), _now_iso(), job_id))
+                " expires_at=NULL, updated_at=? WHERE job_id=? AND lease_id=? AND status=?",
+                (_requeue_status(row), _now_iso(), job_id, lease_id, row["status"]))
             conn.commit()
             raise WikiJobsError("lease-expired : bail expire, job remis en file")
         if int(fencing_token or 0) != int(row["fencing_token"] or 0):
@@ -1427,6 +1431,9 @@ def release_alternate(job_id: str, lease_id: str, fencing_token: int, detail: st
 # ------------------------------------------------------------ administration
 _REQUEUE_TARGETS = {"pending": "pending", "alternate": ALT_PENDING}
 _REQUEUABLE = ("quarantined", ALT_QUARANTINED)
+# terminal_skip etendu aux files actives (gabarits vides) ; requeue peut l'annuler.
+_SKIPPABLE = ("quarantined", ALT_QUARANTINED, "pending", "deferred")
+_UNSKIPPABLE = _REQUEUABLE + (TERMINAL_SKIP,)
 
 
 def _select_admin(conn: sqlite3.Connection, job_ids: list[str] | None,
@@ -1442,9 +1449,12 @@ def _select_admin(conn: sqlite3.Connection, job_ids: list[str] | None,
         prefixes.append(j)
     # Requete fixe, filtres en Python : les quarantaines sont peu nombreuses et
     # aucun SQL n'est compose a partir d'une entree.
+    if not 1 <= len(statuses) <= 4:
+        raise WikiJobsError("liste de statuts invalide")
+    # Requete FIXE a 4 places : la liste est completee par repetition.
     rows = conn.execute(
-        "SELECT * FROM wiki_jobs WHERE status IN (?,?) ORDER BY created_at ASC",
-        (statuses + statuses)[:2]).fetchall()
+        "SELECT * FROM wiki_jobs WHERE status IN (?,?,?,?) ORDER BY created_at ASC",
+        (tuple(statuses) * 4)[:4]).fetchall()
     out = [r for r in rows
            if (not prefixes or any(r["job_id"].startswith(p) for p in prefixes))
            and (not reason_like
@@ -1461,8 +1471,11 @@ def _admin_line(r: sqlite3.Row, to: str) -> dict[str, object]:
 
 def requeue(job_ids: list[str] | None = None, reason_like: str | None = None,
             limit: int = 50, dry_run: bool = True, cause: str = "",
-            target: str = "pending", actor: str = "admin") -> dict[str, object]:
+            target: str = "pending", actor: str = "admin",
+            include_skipped: bool = False) -> dict[str, object]:
     """Remise en file controlee de quarantaines dont la cause est reparee.
+
+    `include_skipped=True` : annule aussi un terminal_skip (rollback audite).
 
     Filtre obligatoire (job_id explicite ou motif de raison), lot borne, dry-run par
     defaut. Ne perd rien : ancienne raison, ancien nombre de tentatives, date et cause
@@ -1478,7 +1491,8 @@ def requeue(job_ids: list[str] | None = None, reason_like: str | None = None,
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        rows = _select_admin(conn, job_ids, reason_like, _REQUEUABLE, limit)
+        rows = _select_admin(conn, job_ids, reason_like,
+                             _UNSKIPPABLE if include_skipped else _REQUEUABLE, limit)
         done, skipped = [], []
         for r in rows:
             newer = conn.execute(
@@ -1518,10 +1532,14 @@ def requeue(job_ids: list[str] | None = None, reason_like: str | None = None,
 
 
 def terminal_skip(job_ids: list[str], cause: str, dry_run: bool = True,
-                  actor: str = "admin") -> dict[str, object]:
+                  actor: str = "admin", include_queued: bool = False) -> dict[str, object]:
     """Source reellement vide/inutile : sortie definitive des files, jamais re-reclamee
     (claim et claim_alternate ne voient que des listes blanches de statuts). Job_id
-    explicite uniquement ; audit comme requeue."""
+    explicite uniquement ; audit comme requeue.
+
+    `include_queued=True` : accepte aussi pending/deferred (gabarits vides qu'aucun
+    LLM ne doit recevoir). Rien n'est efface ; rollback : requeue(include_skipped=True).
+    """
     if not job_ids:
         raise WikiJobsError("job_id(s) obligatoire(s)")
     if not dry_run and not cause.strip():
@@ -1529,9 +1547,12 @@ def terminal_skip(job_ids: list[str], cause: str, dry_run: bool = True,
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        rows = _select_admin(conn, job_ids, None, _REQUEUABLE, len(job_ids))
+        rows = _select_admin(conn, job_ids, None,
+                             _SKIPPABLE if include_queued else _REQUEUABLE, len(job_ids))
         done = []
         for r in rows:
+            if r["status"] in ("pending", "deferred") and r["lease_id"]:
+                continue  # loue entre-temps : jamais sous un consommateur actif
             if not dry_run:
                 _event(conn, r, "terminal-skip", TERMINAL_SKIP, actor, cause.strip())
                 conn.execute(
@@ -1542,6 +1563,89 @@ def terminal_skip(job_ids: list[str], cause: str, dry_run: bool = True,
             done.append(_admin_line(r, TERMINAL_SKIP))
         conn.commit()
         return {"dry_run": dry_run, "count": len(done), "jobs": done}
+    finally:
+        conn.close()
+
+
+def replay_spool(job_ids: list[str], cause: str, dry_run: bool = True,
+                 actor: str = "admin") -> dict[str, object]:
+    """Remet en `submitted` des jobs deferred/alternate_pending dont l'extraction est
+    deja au spool et toujours valide, pour que merge_pending les publie. Zero LLM.
+
+    Garde-fous (tous requis, sinon `skipped` avec le motif) : job_id explicite ;
+    aucune version plus recente de la source (rowid) ; spool lisible, du MEME
+    source_hash/chunk ; re-validation canonique OK ; hash du payload normalise ==
+    payload_hash stocke au submit d'origine ; pas de collision de slug ; job non loue.
+    Audit : un evenement `replay-spool` par job (from_status = rollback).
+    """
+    if not job_ids:
+        raise WikiJobsError("job_id(s) obligatoire(s)")
+    if not dry_run and not cause.strip():
+        raise WikiJobsError("cause obligatoire hors dry-run")
+    _canonical_checked()
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = _select_admin(conn, job_ids, None, ("deferred", ALT_PENDING), len(job_ids))
+        done, skipped = [], []
+        for r in rows:
+            line = _admin_line(r, "submitted")
+            why = ""
+            newer = conn.execute(
+                "SELECT COUNT(*) n FROM wiki_jobs WHERE source=? AND source_hash!=?"
+                " AND contract_version=? AND rowid > (SELECT rowid FROM wiki_jobs"
+                " WHERE job_id=?)", (r["source"], r["source_hash"], CONTRACT_VERSION,
+                                     r["job_id"])).fetchone()
+            if r["contract_version"] != CONTRACT_VERSION:
+                why = "contrat different"
+            elif int(newer["n"] or 0) > 0:
+                why = "source modifiee depuis"
+            elif r["lease_id"]:
+                why = "job loue"
+            elif not r["payload_hash"]:
+                why = "aucun payload_hash d'origine"
+            env: dict = {}
+            if not why:
+                try:
+                    env = json.loads(_spool_path(r["source_hash"], int(r["chunk_index"]))
+                                     .read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    why = "spool absent ou illisible"
+            if not why:
+                src = env.get("source") or {}
+                chunk = src.get("chunk") or {}
+                if (src.get("sha256") != r["source_hash"]
+                        or int(chunk.get("index", -1)) != int(r["chunk_index"])):
+                    why = "spool d'une autre version"
+            if not why:
+                ext = env.get("extraction") or {}
+                doc = {"language": ext.get("language", "fr"),
+                       "confidence": ext.get("confidence", 0),
+                       "note": env.get("note"), "entities": env.get("entities"),
+                       "relations": env.get("relations"), "issues": env.get("issues")}
+                ok, errs_v, _, norm = _validate_all(copy.deepcopy(doc), r["source"])
+                if not ok:
+                    why = "re-validation : " + "; ".join(errs_v)[:120]
+                elif (hashlib.sha256(_canonical(norm).encode("utf-8")).hexdigest()
+                      != r["payload_hash"]):
+                    why = "payload_hash different du submit d'origine"
+                elif _slug_collision(str(norm["note"]["slug"]), r["source"]):
+                    why = "collision de slug"
+            if why:
+                skipped.append({**line, "skip": why})
+                continue
+            if not dry_run:
+                _event(conn, r, "replay-spool", "submitted", actor, cause.strip())
+                cur = conn.execute(
+                    "UPDATE wiki_jobs SET status='submitted', lease_id=NULL, expires_at=NULL,"
+                    " last_error=NULL, updated_at=? WHERE job_id=? AND status=?"
+                    " AND lease_id IS NULL", (_now_iso(), r["job_id"], r["status"]))
+                if cur.rowcount != 1:
+                    skipped.append({**line, "skip": "course : statut change"})
+                    continue
+            done.append(line)
+        conn.commit()
+        return {"dry_run": dry_run, "count": len(done), "jobs": done, "skipped": skipped}
     finally:
         conn.close()
 
@@ -1737,12 +1841,22 @@ def merge_pending(limit: int = 0, max_ms: int = 0) -> dict[str, object]:
                 if len(live) < total:
                     conn.execute("COMMIT")
                     continue
-                # CAS : une version plus recente existe -> stale, ne pas publier.
+                # CAS : une version plus RECENTE existe -> stale, ne pas publier.
+                # Ordre = rowid (monotone), comme submit() et requeue() : une version
+                # plus ANCIENNE (superseded, merged) ne bloque jamais la courante.
+                top = conn.execute(
+                    "SELECT MAX(rowid) r FROM wiki_jobs WHERE source=? AND source_hash=?"
+                    " AND contract_version=?",
+                    (g["source"], g["source_hash"], CONTRACT_VERSION)).fetchone()
                 newer = conn.execute(
                     "SELECT COUNT(*) n FROM wiki_jobs WHERE source=?"
-                    " AND source_hash!=? AND contract_version=?",
-                    (g["source"], g["source_hash"], CONTRACT_VERSION)).fetchone()
+                    " AND source_hash!=? AND contract_version=? AND rowid > ?",
+                    (g["source"], g["source_hash"], CONTRACT_VERSION,
+                     int(top["r"] or 0))).fetchone()
                 if int(newer["n"] or 0) > 0:
+                    for j in live:
+                        _event(conn, j, "merge-stale", "deferred", "merge",
+                               "version plus recente en file")
                     conn.execute(
                         "UPDATE wiki_jobs SET status='deferred',"
                         " attempts=attempts+1, lease_id=NULL, expires_at=NULL,"

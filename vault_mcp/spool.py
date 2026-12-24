@@ -207,8 +207,8 @@ class Spool:
         """Profondeur de file, ages, volume des echecs.
 
         `echecs`/`appliquees` : compat ; ce sont des fenetres glissantes de
-        RETENTION_JOURS (purge du pousseur), cf. `*_14j` (issue #6). La sante
-        COURANTE se lit dans `echecs_recents` (fenetre 1 h — une panne active produit de
+        RETENTION_JOURS (purge du pousseur), cf. `*_14j` (issue #6). La sante COURANTE se lit
+        dans `echecs_recents` (fenetre 1 h — une panne active produit de
         nouveaux receipts chaque cycle) et `echec_recent_s` (age du dernier
         echec) : un stock ancien de conflits CAS ne doit pas ressembler a une
         panne active.
@@ -247,9 +247,7 @@ class Spool:
             "appliquees_14j": len(list(self.done.glob("*.json"))),
             "echecs_14j": len(list(self.failed.glob("*.json"))),
             "fenetre_retention_j": RETENTION_JOURS,
-            "note_compteurs": (
-                "appliquees/echecs = fenetre glissante 14 j (purge done/ failed/), pas un cumul"
-            ),
+            "note_compteurs": "appliquees/echecs = fenetre glissante 14 j (purge done/ failed/), pas un cumul",
         }
 
 

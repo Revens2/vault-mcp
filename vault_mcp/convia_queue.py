@@ -69,6 +69,21 @@ CREATE TABLE IF NOT EXISTS scan_state (
     cle    TEXT PRIMARY KEY,
     valeur TEXT NOT NULL
 );
+
+-- Triage anti-bruit (2026-10-10, append-only) : journal des skips/undo.
+-- Table creee par le meme executescript idempotent que le reste du schema :
+-- les bases existantes sont migrees au premier connect(), sans reprise manuelle.
+CREATE TABLE IF NOT EXISTS triage_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at          TEXT    NOT NULL,
+    source_path TEXT    NOT NULL,
+    source_hash TEXT    NOT NULL,
+    action      TEXT    NOT NULL,
+    reason      TEXT    NOT NULL DEFAULT '',
+    classifier_version TEXT NOT NULL DEFAULT '',
+    actor       TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_triage_events_path ON triage_events (source_path, id);
 """
 
 
@@ -197,6 +212,16 @@ SUPERSEDED = "superseded"
 BLOCKED = "blocked"
 MISSING = "missing"
 
+# Triage anti-bruit (2026-10-10) : statut DISTINCT, jamais `blocked`/`superseded`.
+# Une ligne `analysis_skipped` est exclue de `list_pending`/`pending_count` (filtre
+# `status = 'pending'`), ignoree par le scan et la reconciliation (seules les
+# lignes `pending`/`missing` bougent), et ne redevient `pending` que via
+# `triage_undo` (reversible, audite) ou par une NOUVELLE version source
+# (nouveau hash -> nouvelle ligne `pending`). La source n'est jamais touchee,
+# aucune ligne n'est supprimee.
+SKIPPED = "analysis_skipped"
+TRIAGE_ACTIONS = ("skipped", "requeued")
+
 # Motifs de blocage : le consommateur ChatGPT ne peut définitivement pas
 # lire/analyser la conversation (refus plateforme répété, lecture impossible).
 # `blocked` est DURABLE : ni le scan ni une relecture ne le retire — seule une
@@ -290,6 +315,24 @@ def scan(limit: int = 0) -> dict[str, int]:
             digest = sha256_of(path)
             previous = known.get(rel)
             if previous and previous[0] == digest:
+                if previous[1] == SUPERSEDED:
+                    # Revision disque COURANTE masquee : `mark_done` d'une version
+                    # anterieure l'a passee `superseded` (`_supersede` vise tout hash
+                    # different du hash analyse). Mesure 2026-10-09 : 59 revisions
+                    # dont 10 avec croissance reelle, invisibles pour `list_pending`.
+                    # Elle redevient la seule `pending` du chemin.
+                    conn.execute(
+                        "UPDATE pending_analysis SET status = 'pending' WHERE source_path = ?"
+                        " AND source_hash = ? AND version = ? AND status = ?",
+                        (rel, digest, ANALYSIS_VERSION, SUPERSEDED),
+                    )
+                    _supersede(conn, rel, digest)
+                    stats["revelees"] = stats.get("revelees", 0) + 1
+                    continue
+                # Triage : une revision `analysis_skipped` au hash courant reste
+                # skippee (comptee inchangee) ; seul un NOUVEAU hash recree du
+                # `pending` plus bas. Ni `_supersede` ni la remontee ci-dessus
+                # ne touchent aux lignes skippees.
                 stats["inchanges"] += 1
                 continue
             fields = _frontmatter_fields(path)
@@ -367,12 +410,12 @@ def reconcile_lost_analyses() -> int:
                 continue
             if (MIRROR_ROOT / row["analysis_path"]).is_file():
                 continue
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE pending_analysis SET status = 'pending', analysed_at = NULL,"
-                " analysis_path = NULL WHERE event_id = ?",
+                " analysis_path = NULL WHERE event_id = ? AND status = 'done'",
                 (row["event_id"],),
             )
-            remises += 1
+            remises += cur.rowcount or 0
         conn.commit()
     finally:
         conn.close()
@@ -709,6 +752,179 @@ def blocked_events(source_path: str, limit: int = 50) -> list[dict[str, object]]
         conn.close()
 
 
+def _lease_db_path() -> Path:
+    """Base des baux, lue a chaque appel (tests + env du runner)."""
+    return Path(os.environ.get("CONVIA_WORKER_DB", "/var/lib/convia-worker/leases.db"))
+
+
+def _active_lease(source_path: str) -> dict[str, object] | None:
+    """Bail non expire sur le chemin, ou None. Lecture seule (mode ro : aucun
+    journal WAL cree, meme sur une base appartenant a un autre uid).
+
+    Erreur d'acces (base absente/inlisible) -> QueueError fail-closed : skipper
+    sans voir les baux risquerait de passer sous un claim concurrent.
+    """
+    db = _lease_db_path()
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=5)
+    except sqlite3.Error as exc:
+        raise QueueError("baux illisibles (%s) : triage refuse, relister" % db) from exc
+    try:
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT source_path, source_hash, owner, token, acquired_at, expires_at"
+                " FROM leases WHERE source_path = ?",
+                (source_path,),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise QueueError("baux illisibles (%s) : triage refuse, relister" % db) from exc
+        if row is None:
+            return None
+        if float(row["expires_at"]) <= time.time():
+            return None
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def triage_skip(source_path: str, expected_hash: str, reason: str,
+                classifier_version: str, actor: str = "triage") -> dict[str, object] | None:
+    """Passe UNE identite (`source_path`, `source_hash`, version) en `analysis_skipped`.
+
+    CAS strict : seule la ligne `pending` la plus recente du chemin, avec le hash
+    epingle, transite. Hash perime, ligne non-`pending` (done/skipped/blocked/
+    missing/superseded), ou bail actif du consumer sur ce chemin -> RIEN n'est
+    ecrit (QueueError fail-open, ou None si plus rien en attente). Chaque skip
+    reussi est journalise dans `triage_events` (raison/version/hash/acteur).
+    Ne touche ni a `blocked`, ni aux autres lignes, ni a la source.
+    """
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT event_id, source_hash FROM pending_analysis"
+            " WHERE source_path = ? AND version = ? AND status = 'pending'"
+            " ORDER BY event_id DESC LIMIT 1",
+            (source_path, ANALYSIS_VERSION),
+        ).fetchone()
+        if row is None:
+            return None
+        if expected_hash and expected_hash != row["source_hash"]:
+            raise QueueError(
+                "hash périmé : la conversation a changé depuis le list "
+                f"(visé {expected_hash[:12]}…, actuel {row['source_hash'][:12]}…)."
+                " Relister avant de trier ; la version courante reste en file."
+            )
+        bail = _active_lease(source_path)
+        if bail is not None:
+            raise QueueError(
+                "bail actif (%s, jeton %s) : le consumer traite cette conversation,"
+                " triage refuse, relister plus tard." % (bail["owner"], bail["token"])
+            )
+        motif = (reason or "").strip()[:120]
+        if not motif:
+            raise QueueError("motif exigé : pourquoi cette conversation est-elle sans intérêt ?")
+        version = (classifier_version or "").strip()[:80]
+        if not version:
+            raise QueueError("version du classifieur exigée (traçabilité).")
+        now = _now()
+        cur = conn.execute(
+            "UPDATE pending_analysis SET status = ? WHERE event_id = ? AND status = 'pending'",
+            (SKIPPED, row["event_id"]),
+        )
+        if (cur.rowcount or 0) < 1:
+            raise QueueError("transition concurrente : la ligne n'est plus pending, relister.")
+        conn.execute(
+            "INSERT INTO triage_events (at, source_path, source_hash, action,"
+            " reason, classifier_version, actor) VALUES (?,?,?,?,?,?,?)",
+            (now, source_path, row["source_hash"], "skipped",
+             motif, version, actor[:120]),
+        )
+        conn.commit()
+        return {"event_id": row["event_id"], "source_path": source_path,
+                "source_hash": row["source_hash"], "reason": motif,
+                "classifier_version": version, "skipped_at": now}
+    finally:
+        conn.close()
+
+
+def triage_undo(source_path: str, expected_hash: str = "",
+                actor: str = "triage") -> dict[str, object] | None:
+    """Rollback d'un skip : `analysis_skipped` -> `pending`, audite (`requeued`).
+
+    Meme prudence CAS que `triage_skip` : hash epingle, seule la ligne skippee la
+    plus recente transite. Rend la ligne remise en file, ou None si rien n'etait skippe.
+    """
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT event_id, source_hash FROM pending_analysis"
+            " WHERE source_path = ? AND version = ? AND status = ?"
+            " ORDER BY event_id DESC LIMIT 1",
+            (source_path, ANALYSIS_VERSION, SKIPPED),
+        ).fetchone()
+        if row is None:
+            return None
+        if expected_hash and expected_hash != row["source_hash"]:
+            raise QueueError(
+                "hash périmé : l'unité skippée a changé depuis le list "
+                f"(visé {expected_hash[:12]}…, actuel {row['source_hash'][:12]}…)."
+                " Relister avant de remettre en file."
+            )
+        now = _now()
+        cur = conn.execute(
+            "UPDATE pending_analysis SET status = 'pending' WHERE event_id = ? AND status = ?",
+            (row["event_id"], SKIPPED),
+        )
+        if (cur.rowcount or 0) < 1:
+            raise QueueError("transition concurrente : la ligne n'est plus skippée, relister.")
+        conn.execute(
+            "INSERT INTO triage_events (at, source_path, source_hash, action,"
+            " reason, classifier_version, actor) VALUES (?,?,?,?,?,?,?)",
+            (now, source_path, row["source_hash"], "requeued", "", "", actor[:120]),
+        )
+        conn.commit()
+        return {"event_id": row["event_id"], "source_path": source_path,
+                "source_hash": row["source_hash"], "requeued_at": now}
+    finally:
+        conn.close()
+
+
+def list_skipped(limit: int = 50) -> list[dict[str, object]]:
+    """Unités skippées par le triage, les plus récentes d'abord. Lecture seule."""
+    conn = connect()
+    try:
+        return [
+            {"event_id": row["event_id"], "path": row["source_path"],
+             "source": row["source_agent"], "session_id": row["session_id"],
+             "title": row["title"], "hash": row["source_hash"]}
+            for row in conn.execute(
+                "SELECT event_id, source_path, source_agent, session_id, title,"
+                " source_hash FROM pending_analysis"
+                " WHERE status = ? AND version = ? ORDER BY event_id DESC LIMIT ?",
+                (SKIPPED, ANALYSIS_VERSION, max(1, min(limit or 50, 200))),
+            )
+        ]
+    finally:
+        conn.close()
+
+
+def triage_events(source_path: str, limit: int = 50) -> list[dict[str, object]]:
+    """Journal d'audit des skips / remises en file d'un chemin."""
+    conn = connect()
+    try:
+        return [
+            dict(r) for r in conn.execute(
+                "SELECT at, source_path, source_hash, action, reason,"
+                " classifier_version, actor FROM triage_events"
+                " WHERE source_path = ? ORDER BY id DESC LIMIT ?",
+                (source_path, max(1, min(limit or 50, 200))),
+            )
+        ]
+    finally:
+        conn.close()
+
+
 def status() -> dict[str, object]:
     conn = connect()
     try:
@@ -744,6 +960,7 @@ def status() -> dict[str, object]:
             "analysis_superseded": counts.get(SUPERSEDED, 0),
             "analysis_blocked": counts.get(BLOCKED, 0),
             "analysis_missing": counts.get(MISSING, 0),
+            "analysis_skipped": counts.get(SKIPPED, 0),
             "pending_by_source": by_source,
             "oldest_analysis_pending": dict(oldest) if oldest else None,
             "last_analysis": dict(last) if last else None,

@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 from vault_mcp import dirty
-from vault_mcp.index import APERCU_CARACTERES, Resultat, repertoire_index
+from vault_mcp.index import APERCU_CARACTERES, Resultat, chemins_publies, repertoire_index
 from vault_mcp.lexical import tokens
 from vault_mcp.selection import indexable, notes, repertoire_vault
 
@@ -60,14 +60,43 @@ def poids() -> float:
     return float(os.environ.get("VAULT_MCP_POIDS_FRAIS", "1.0"))
 
 
+# (repertoire, mtime_ns, taille de meta.json) -> chemins : recalcul seulement quand
+# une generation est publiee, pas a chaque passage du worker.
+_CHEMINS_CACHE: dict[str, object] = {}
+_CHEMINS_VIDE: frozenset[str] = frozenset()
+
+
 def chemins_indexes() -> set[str]:
-    """Notes presentes dans l'index publie, lues depuis `meta.json` (sans verrou ni vecteurs)."""
+    """Notes presentes dans l'index publie (sans verrou ni vecteurs).
+
+    Lues dans la table des chemins de `fragments.<gen>.bin` (quelques Mo, aucun
+    fragment decode) ; repli sur le parse complet de `meta.json` seulement si la
+    generation publiee n'a pas de projection (index publie par l'ancien code).
+    Avant 2026-10-30 : 279 Mo de JSON parses a chaque passage (toutes les minutes).
+    """
+    repertoire = repertoire_index()
     try:
-        document = json.loads((repertoire_index() / "meta.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        etat = (repertoire / "meta.json").stat()
+    except OSError:
         return set()
-    fragments = document if isinstance(document, list) else document.get("fragments", [])
-    return {fragment["chemin"] for fragment in fragments}
+    cle = (str(repertoire), etat.st_mtime_ns, etat.st_size)
+    if _CHEMINS_CACHE.get("cle") == cle:
+        memo = _CHEMINS_CACHE.get("chemins")
+        return set(memo) if isinstance(memo, frozenset) else set(_CHEMINS_VIDE)
+    chemins_bin = chemins_publies(repertoire)
+    if chemins_bin is not None:
+        chemins = set(chemins_bin)
+    else:
+        try:
+            document = json.loads((repertoire / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        fragments = document if isinstance(document, list) else document.get("fragments", [])
+        chemins = {fragment["chemin"] for fragment in fragments}
+        del document, fragments
+    _CHEMINS_CACHE["cle"] = cle
+    _CHEMINS_CACHE["chemins"] = frozenset(chemins)
+    return chemins
 
 
 def ensemble_frais() -> dict[str, int]:

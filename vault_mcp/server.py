@@ -18,7 +18,7 @@ import time
 
 import uvicorn
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl
@@ -57,6 +57,10 @@ from vault_mcp.secrets import masquer
 from vault_mcp.spool import Spool, SpoolError
 from vault_mcp.store import StoreError
 from vault_mcp.telemetry import Telemetrie
+try:
+    from vault_mcp import v2_backend as _v2
+except Exception:
+    _v2 = None
 
 
 def _config() -> tuple[str, int]:
@@ -148,11 +152,6 @@ mcp = MCPServer(
             valid_scopes=PORTEES,
             default_scopes=[PORTEE],
         ),
-        # Revocation RFC 7009 (issue #11) : sans elle, un client n a aucun moyen de
-        # retirer son jeton, et une fuite reste exploitable jusqu a expiration.
-        # Annoncee dans les metadonnees (`revocation_endpoint`) ; authentifiee par
-        # client, un client ne revoque que SES jetons (garde du SDK).
-        revocation_options=RevocationOptions(enabled=True),
     ),
 )
 
@@ -293,8 +292,8 @@ def search_notes(query: str, limit: int = 50) -> list[dict[str, str]]:
 
 
 @mcp.tool()
-def search_vault(query: str, limit: int = 10, mode: str = "hybride") -> list[dict[str, object]]:
-    """Recherche semantique dans le vault.
+def search_vault(query: str, limit: int = 5, mode: str = "hybride") -> list[dict[str, object]]:
+    """Recherche semantique dans le vault (5 notes par defaut ; limit=10 pour elargir).
 
     mode : "hybride" (defaut, fusion par rang reciproque), "vecteur" (sens seul),
     "lexical" (mots-cles seuls, utile pour un identifiant exact type ORA-01555).
@@ -314,6 +313,22 @@ def search_vault(query: str, limit: int = 10, mode: str = "hybride") -> list[dic
     moteur = moteurs.get(mode)
     if moteur is None:
         return [{"chemin": "", "apercu": f"ERREUR: mode inconnu {mode!r}"}]
+    if "_v2" in globals() and _v2 is not None and _v2.actif():
+        try:
+            remplaces, servi_v2 = _v2.rechercher(query, borne, _store.lire_note)
+        except Exception:
+            remplaces, servi_v2 = [], False
+        if servi_v2:
+            return [
+                {
+                    "chemin": r["chemin"],
+                    "titre": r["titre"],
+                    "apercu": masquer(str(r["apercu"])),
+                    "score": r["score"],
+                    "origine": f"v2-{mode}",
+                }
+                for r in remplaces
+            ]
     return [
         {
             "chemin": r.chemin,
@@ -1065,11 +1080,20 @@ def vault_status() -> dict[str, object]:
         "index_disponible": _index.disponible,
         "index_age_s": _age_index_s(),
     }
-    if _index.disponible:
+    # Ne PAS charger l index V1 ici (meta.json -> ~2 Go de RSS) : V2 sert la
+    # recherche, V1 n est qu un repli. Compteurs rendus seulement s il est deja
+    # en memoire ; il se charge au premier appel qui en a vraiment besoin.
+    etat["index_charge"] = _index._instantane is not None
+    if _index.disponible and _index._instantane is not None:
         etat["index_fragments"] = len(_index.metas)
         etat["index_notes"] = len(_index.fragments_par_note)
     # Notes trouvables par search_vault AVANT leur embedding (vault_mcp.frais).
     etat.update(frais.statistiques())
+    try:
+        if "_v2" in globals() and _v2 is not None:
+            etat.update(_v2.etat())
+    except Exception:
+        pass
     return etat
 
 

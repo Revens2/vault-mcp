@@ -17,7 +17,10 @@ Memes sources de verite que le principal : miroir Drive + index + voie fraiche.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
+from pathlib import Path
 from collections.abc import MutableMapping
 from typing import Any
 
@@ -32,6 +35,10 @@ from vault_mcp.mirror_store import MirrorStore
 from vault_mcp.safety import CheminInvalideError, normalize_path
 from vault_mcp.secrets import masquer
 from vault_mcp.store import StoreError
+try:
+    from vault_mcp import v2_backend as _v2
+except Exception:
+    _v2 = None
 
 CHEMIN_PUBLIC = "/mcp"
 OUTILS_LECTURE = frozenset(
@@ -111,6 +118,19 @@ def search_vault(query: str, limit: int = 10, mode: str = "hybride") -> list[dic
     if moteur is None:
         return [{"chemin": "", "apercu": f"ERREUR: mode inconnu {mode!r}"}]
     borne = min(max(limit, 1), 100)
+    if _v2 is not None and _v2.actif():
+        remplaces, servi_v2 = _v2.rechercher(query, borne, _store.lire_note)
+        if servi_v2:
+            return [
+                {
+                    "chemin": r["chemin"],
+                    "titre": r["titre"],
+                    "apercu": masquer(str(r["apercu"])),
+                    "score": r["score"],
+                    "origine": f"v2-{mode}",
+                }
+                for r in remplaces
+            ]
     if not _index.disponible:
         resultats = frais.rechercher(query, borne) if mode != "vecteur" else []
     else:
@@ -152,9 +172,37 @@ def context_status() -> dict[str, object]:
     except OSError:
         etat["index_age_s"] = None
     etat.update(frais.statistiques())
+    if _v2 is not None:
+        etat.update(_v2.etat())
     return etat
 
 
+def _empreintes_supplementaires() -> frozenset[str]:
+    """Jetons dedies supplementaires (un par client), stockes en EMPREINTE SHA-256.
+    Fichier `VAULT_CONTEXT_EXTRA_TOKENS_FILE` : une ligne `<sha256 hex> <label>`,
+    `#` = commentaire. Relu a chaque requete : revoquer = retirer la ligne, sans
+    redemarrage. Fichier absent/illisible = aucun jeton supplementaire (fail-closed).
+    Le serveur etant lecture seule par construction, ces jetons le sont aussi."""
+    chemin = os.environ.get("VAULT_CONTEXT_EXTRA_TOKENS_FILE", "")
+    if not chemin:
+        return frozenset()
+    try:
+        lignes = Path(chemin).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return frozenset()
+    return frozenset(
+        champs[0].lower()
+        for champs in (ligne.split() for ligne in lignes)
+        if champs and not champs[0].startswith("#") and len(champs[0]) == 64
+    )
+def jeton_supplementaire_valide(entete: str | None) -> bool:
+    if not entete:
+        return False
+    parties = entete.split(None, 1)
+    if len(parties) != 2 or parties[0].lower() != "bearer" or len(parties[1].strip()) < 32:
+        return False
+    empreinte = hashlib.sha256(parties[1].strip().encode()).hexdigest()
+    return any(hmac.compare_digest(empreinte, e) for e in _empreintes_supplementaires())
 class BearerObligatoire:
     """Refuse toute requete HTTP sans le jeton dedie. Aucune autre voie d'entree."""
 
@@ -163,8 +211,9 @@ class BearerObligatoire:
         self._jeton = jeton
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and not token_valide(
-            _entete(scope, b"authorization"), self._jeton
+        entete = _entete(scope, b"authorization")
+        if scope["type"] == "http" and not (
+            token_valide(entete, self._jeton) or jeton_supplementaire_valide(entete)
         ):
             debut: MutableMapping[str, Any] = {
                 "type": "http.response.start",

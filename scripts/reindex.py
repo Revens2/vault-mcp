@@ -49,7 +49,10 @@ ATTENTE_VERROU_S = float(os.environ.get("VAULT_MCP_ATTENTE_VERROU_S", "1800"))
 __all__ = ["EXCLUS", "FICHIERS_EXCLUS", "VAULT_DEFAUT", "notes", "repertoire_vault"]
 
 
-def construire(racine: Path) -> tuple[np.ndarray, list[MetaFragment], dict[str, list[str]]]:
+def construire(
+    racine: Path,
+) -> tuple[np.ndarray, list[MetaFragment], dict[str, list[str]], list[str]]:
+    """(vecteurs, metas, backlinks, textes complets alignes sur metas -- pour le BM25)."""
     fichiers = notes(racine)
     textes: list[str] = []
     metas: list[MetaFragment] = []
@@ -82,7 +85,7 @@ def construire(racine: Path) -> tuple[np.ndarray, list[MetaFragment], dict[str, 
             )
 
     if not textes:
-        return np.empty((0, 384), dtype=np.float32), [], backlinks
+        return np.empty((0, 384), dtype=np.float32), [], backlinks, []
 
     morceaux: list[np.ndarray] = []
     for debut in range(0, len(textes), LOT):
@@ -90,7 +93,7 @@ def construire(racine: Path) -> tuple[np.ndarray, list[MetaFragment], dict[str, 
         fait = min(debut + LOT, len(textes))
         print(f"  vectorises {fait}/{len(textes)}", end="\r", file=sys.stderr)
     print(file=sys.stderr)
-    return np.vstack(morceaux), metas, backlinks
+    return np.vstack(morceaux), metas, backlinks, textes
 
 
 def verifier(racine: Path, repertoire: Path) -> int:
@@ -101,7 +104,7 @@ def verifier(racine: Path, repertoire: Path) -> int:
         print("index absent")
         return 1
     dans_vault = {f.relative_to(racine).as_posix() for f in notes(racine)}
-    dans_index = {m.chemin for m in index.metas}
+    dans_index = index.chemins_indexes()
     manquantes = dans_vault - dans_index
     orphelines = dans_index - dans_vault
     print(f"notes dans le vault : {len(dans_vault)}")
@@ -138,8 +141,11 @@ def main() -> int:
     # publie a T0+2 h un etat calcule sur N -- l'incremental disparait en silence.
     try:
         with verrou_writers(repertoire, ATTENTE_VERROU_S):
-            vecteurs, metas, backlinks = construire(racine)
-            sauvegarder(repertoire, vecteurs, metas, backlinks)
+            vecteurs, metas, backlinks, textes = construire(racine)
+            # textes : le BM25 de la generation (bm25.<gen>.bin) est publie avec elle,
+            # les serveurs n ont plus a le reconstruire depuis le miroir.
+            sauvegarder(repertoire, vecteurs, metas, backlinks, textes=textes)
+            del textes
     except VerrouOccupe:
         print(
             f"verrou writer non obtenu apres {ATTENTE_VERROU_S:.0f}s : full abandonne",

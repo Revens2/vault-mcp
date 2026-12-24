@@ -16,8 +16,13 @@ data/
 # Sauvegardes / anciennes versions
 *.bak
 *.bak.*
+*.bak-*
 *~
 *.orig
+
+# Artefacts locaux
+.bench-tmp/
+bin/
 
 # Python
 venv/
