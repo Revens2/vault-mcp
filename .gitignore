@@ -33,3 +33,6 @@ __pycache__/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Artefacts de benchmark locaux
+.bench-tmp/
