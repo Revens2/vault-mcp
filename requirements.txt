@@ -10,7 +10,7 @@
 annotated-types==0.8.0
 anyio==4.14.2
 attrs==26.1.0
-certifi==2026.7.22
+certifi==2026.10.23
 cffi==2.1.0
 charset-normalizer==3.4.9
 click==8.4.2
@@ -22,9 +22,9 @@ fsspec==2026.7.0
 h11==0.16.0
 hf-xet==1.6.0
 httpcore==1.0.9
-httpcore2==2.9.1
+httpcore2==2.16.0
 httpx==0.28.1
-httpx2==2.9.1
+httpx2==2.16.0
 huggingface-hub==1.27.0
 idna==3.18
 jsonschema==4.26.0
@@ -35,7 +35,7 @@ mcp-types==2.2.0
 mmh3==5.2.1
 numpy==2.5.2
 onnxruntime==1.28.0
-opentelemetry-api==1.44.0
+opentelemetry-api==1.45.2
 packaging==26.3
 pillow==12.3.0
 protobuf==7.35.1
@@ -43,7 +43,7 @@ py-rust-stemmers==0.1.8
 pycparser==3.0
 pydantic==2.13.4
 pydantic-core==2.46.4
-pyjwt[crypto]==2.13.0
+pyjwt[crypto]==2.15.1
 python-multipart==0.0.32
 pyyaml==6.0.3
 referencing==0.37.0
@@ -56,5 +56,5 @@ tqdm==4.70.0
 truststore==0.10.4
 typing-extensions==4.16.0
 typing-inspection==0.4.2
-urllib3==2.7.0
+urllib3==2.8.0
 uvicorn==0.52.1
