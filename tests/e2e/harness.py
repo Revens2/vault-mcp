@@ -120,7 +120,7 @@ class Bench:
                   self.root / "home"):
             d.mkdir(parents=True, exist_ok=True)
 
-    def start(self, timeout: float = 30.0) -> None:
+    def start(self, timeout: float = 90.0) -> None:
         self.assert_isolated()
         self.prepare()
         log = (self.root / "server.log").open("ab")

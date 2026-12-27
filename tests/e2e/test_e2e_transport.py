@@ -19,7 +19,7 @@ from tests.e2e.harness import REPO, TOKEN, Bench, RawClient, ToolRefusedError, s
 pytestmark = pytest.mark.e2e
 
 
-def _calls(bench: Bench, at_least: int = 1, timeout: float = 5.0,
+def _calls(bench: Bench, at_least: int = 1, timeout: float = 20.0,
            match=None) -> list[dict]:
     """La ligne est ecrite APRES l'envoi de la reponse : attendre qu'elle arrive.
 

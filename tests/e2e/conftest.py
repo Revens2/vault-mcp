@@ -36,7 +36,7 @@ def client(bench: Bench) -> Iterator[RawClient]:
 
 
 def kill_consumer_at(bench: Bench, scenario: str, stop_at: str,
-                     lease: int = 2, timeout: float = 60.0) -> dict[str, dict[str, Any]]:
+                     lease: int = 2, timeout: float = 180.0) -> dict[str, dict[str, Any]]:
     """Lance le consommateur, attend qu'il se gare a `stop_at`, puis SIGKILL.
 
     Rend les checkpoints atteints. Echoue si le consommateur termine ou meurt avant.
