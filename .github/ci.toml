@@ -1,0 +1,50 @@
+# Réglages de ci-verif. Shell, unités systemd, formats et secrets : contrôles de base.
+# La forge a l'architecture de la production (arm64, Python 3.12) : l'environnement est
+# reconstruit depuis le verrou à empreintes, et c'est lui qui passe les tests.
+[[python]]
+nom = "suite complète, installation à empreintes"
+requirements = ["requirements.lock"]
+hashes = true
+entrees = ["vault_mcp/**", "tests/**", "scripts/**", "requirements*", "pyproject.toml"]
+# Le modèle de vectorisation, téléchargé une fois ; les vecteurs calculés, eux, ne sont jamais gardés.
+env = { VAULT_MCP_MODEL_CACHE = "/cache/modeles", VAULT_MCP_EMBED_CACHE = "/tmp/vecteurs.sqlite" }
+paquets = ["pytest", "pytest-asyncio"]
+commandes = [
+    "uv pip check",
+    # Le SDK testé est bien celui qui est épinglé, et les trois listes disent la même chose.
+    '''python - <<'PY'
+import re
+from importlib.metadata import version
+from pathlib import Path
+
+
+def lire(nom):
+    motif = r"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?==([^\s#;\\]+)"
+    return {n.lower().replace("_", "-"): v for n, v in re.findall(motif, Path(nom).read_text(), re.M)}
+
+
+directes, verrou, liste = map(lire, ("requirements.in", "requirements.lock", "requirements.txt"))
+assert verrou == liste, f"requirements.lock et requirements.txt divergent : {set(verrou.items()) ^ set(liste.items())}"
+for paquet in ("mcp", "uvicorn", "starlette", "pydantic", "httpx", "numpy", "fastembed"):
+    attendu, installe = directes[paquet], version(paquet)
+    assert attendu == installe == verrou[paquet], f"{paquet} : épinglé {attendu}, installé {installe}"
+    print(f"{paquet} {installe} OK")
+PY''',
+    # test_auth.py demande l'environnement de production (autorité CA) : hors CI. tests/e2e : bloc suivant.
+    "python -m pytest tests -q --ignore=tests/test_auth.py --ignore=tests/e2e --durations=8",
+]
+
+# Pannes du consommateur : serveur réel en sous-processus, tué aux frontières. Trois passes,
+# car un test de course vert une fois ne prouve rien.
+[[python]]
+nom = "pannes injectées (3 passes)"
+requirements = ["requirements.lock"]
+hashes = true
+entrees = ["vault_mcp/**", "tests/**", "scripts/**", "requirements*", "pyproject.toml"]
+paquets = ["pytest", "pytest-asyncio", "pytest-xdist"]
+commandes = [
+    # Le banc relance le serveur à chaque test sans écrire de bytecode : sans cette compilation,
+    # chaque démarrage recompile toutes les dépendances.
+    '''python -m compileall -q -j 0 "$(python -c 'import site; print(site.getsitepackages()[0])')" vault_mcp || true''',
+    "for passe in 1 2 3; do python -m pytest tests/e2e -m e2e -q -n 2 --durations=3; done",
+]
