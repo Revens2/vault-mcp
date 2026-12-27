@@ -72,8 +72,7 @@ def test_jeton_invalide_http_error(bench: Bench) -> None:
 def test_outil_en_erreur_trace_sans_contenu(bench: Bench, client: RawClient) -> None:
     with pytest.raises(ToolRefusedError):
         client.call("convia_read_for_analysis", path="raw/assets/ConvIA/x/absent.md")
-    time.sleep(0.3)
-    last = [c for c in _calls(bench) if c["tool"]][-1]
+    last = _calls(bench, match=lambda c: c["tool"] == "convia_read_for_analysis")[-1]
     assert last["outcome"] == "tool_error"
     assert "introuvable" in (last["error"] or "")
     assert last["ref"].startswith("p:") and "absent" not in last["ref"]
@@ -101,6 +100,7 @@ def test_consommateur_tue_visible_dans_le_journal(bench: Bench) -> None:
     bench.add_wiki_doc("doc-t.md", canary.wiki_doc(99))
     seen = kill_consumer_at(bench, "wiki", "claim", lease=60)
     session = seen["init"]["session"]
+    _calls(bench, match=lambda c: c["tool"] == "wiki_ingest_claim")
     out = _telemetry_cli(bench, "calls", session[:12])
     tools = [line.split()[4] for line in out.splitlines() if "tools/call" in line]
     assert tools == ["wiki_ingest_sync", "wiki_ingest_claim"], out
@@ -163,8 +163,7 @@ def test_gros_corps_passe_en_flux_et_reste_trace(bench: Bench, client: RawClient
         client.call("convia_write_analysis", source_path=path,
                     source_hash=read["source_sha256"],
                     analysis_version=read["analysis_version"], markdown=enorme)
-    time.sleep(0.3)
-    last = [c for c in _calls(bench) if c["tool"]][-1]
+    last = _calls(bench, match=lambda c: c["tool"] == "convia_write_analysis")[-1]
     assert last["tool"] == "convia_write_analysis"
     assert last["bytes_in"] > 400_000
     assert last["outcome"] == "tool_error"
